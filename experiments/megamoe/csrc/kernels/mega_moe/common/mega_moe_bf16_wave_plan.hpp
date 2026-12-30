@@ -114,13 +114,20 @@ MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t OutputRowsInY(uint64_t capacity, ui
     return sourceRows > maxSliceRows ? sourceRows - maxSliceRows : 0U;
 }
 
-// Each Cube/Vector pair owns two Gate/Up slots. Credits are returned after the vector consumes the tile.
-constexpr uint32_t kRawStages = 2;
+// Each Cube/Vector pair owns four Gate/Up slots. Credits are returned once the vector loads the tile into UB.
+constexpr uint32_t kRawStages = 4;
 constexpr uint64_t kRawTileElements = uint64_t(kGmm1Rows) * kPairedColumns;
+constexpr uint64_t kRawGateUpTileElements = uint64_t(kGmm1Rows) * kTileColumns;
 MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t RawTileOffset(uint32_t core, uint32_t sequence)
 {
-    return (core * kRawStages + sequence % kRawStages) * kRawTileElements;
+    return (static_cast<uint64_t>(core) * kRawStages + sequence % kRawStages) * kRawTileElements;
 }
+// Merged [256, 256] Gate/Up slot occupying the contiguous rawGate + rawUp workspace region.
+MEGA_MOE_WAVE_HOST_DEVICE constexpr uint64_t RawGateUpTileOffset(uint32_t core, uint32_t sequence)
+{
+    return (static_cast<uint64_t>(core) * kRawStages + sequence % kRawStages) * kRawGateUpTileElements;
+}
+static_assert(RawGateUpTileOffset(kMaxCores, 0) == 2ULL * RawTileOffset(kMaxCores, 0));
 struct ForwardWorkspaceLayout {
     uint64_t readyOffset, rowsInY, weightOffset, rawGateOffset, rawUpOffset, totalBytes;
     MEGA_MOE_WAVE_HOST_DEVICE constexpr ForwardWorkspaceLayout(uint64_t baseBytes, uint64_t capacity, uint64_t experts,

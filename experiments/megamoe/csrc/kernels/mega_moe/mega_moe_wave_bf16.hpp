@@ -754,8 +754,8 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
                             topK_ <= Plan::kIndexElements / group;
     if (MegaMoeBF16Routing::TryUnpermute<TopkWeightT, false, HasDropped>(
             params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD, params_.y2GmAddr, k_, topK_,
-            interleave ? group * aivCoreIdx_ : coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,
-            params_.probsGmAddr, params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady,
+            interleave ? group * aivCoreIdx_ : coreOffset, coreLen, Plan::kHybridUbBytes, params_.probsGmAddr,
+            params_.tilingData->routeWeightBeforeGmm2 == 0U, sharedOutput, sharedReady,
             interleave ? blockAivNum_ : 1U)) {
         return;
     }
@@ -1292,29 +1292,45 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::SwigluWave(const WaveRan
                     MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIV_SWIGLU_WAIT, slice.expert,
                                                        slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_, f);
                     GateUpCompletion::Wait(sequence);
-                    epilogue.LoadRawTile(params_.forwardRawGate, params_.forwardRawUp,
-                                         RawTileOffset(blockIdx_, sequence), shape.m(), shape.n());
+                    epilogue.LoadRawTile(params_.forwardRawGate, RawGateUpTileOffset(blockIdx_, sequence), shape.m(),
+                                         shape.n(), m);
+                    GateUpCompletion::Release(sequence++);
                 }
                 MegaMoeTrainTimerPassiveScope activation(timer_, MegaMoeTrainTimer::AIV_SWIGLU, slice.expert,
                                                          slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_, f);
+                const typename Epilogue::BlockShape blockShape{shape.m(), shape.n(), 0, 0};
+                const typename Epilogue::BlockCoord blockCoord{static_cast<int64_t>(m) * f + n, 0, 0, 0, 0, 0};
+                constexpr bool kOverlapBf16Save = (SaveMode == MegaMoeBF16Impl::kSaveBf16);
+                if constexpr (kOverlapBf16Save) {
+                    // Launch SwiGLU on PIPE_V into disjoint hpUb_ first so SaveRows on PIPE_MTE3
+                    // overlaps activation while reading the immutable Gate/Up UB tiles.
+                    epilogue.Compute(blockShape);
+                }
                 if constexpr (SaveMode != MegaMoeBF16Impl::kSaveNone) {
 #ifdef DEEPEP_MEGAMOE_TIMER
                     MegaMoeTrainTimerPassiveScope save(timer_, MegaMoeTrainTimer::AIV_SAVE_GATE_UP, slice.expert,
                                                        slice.row + m, shape.m(), n, kGmm1Rows, kPairedColumns, k_, f);
 #endif
+                    if constexpr (kOverlapBf16Save) {
+                        epilogue.BeginSaveRows();
+                    }
                     PeerRowLayout<UbPeerPrefix> layout{{waveCumsum_}, {},
-                                                             worldSize_,    expertPerRank_,
-                                                             rankId_,       params_.tilingData->dispatchRanksPerNode};
+                                                       worldSize_,    expertPerRank_,
+                                                       rankId_,       params_.tilingData->dispatchRanksPerNode};
                     layout.fastCut = (params_.tilingData->bf16Switches & kMegaMoeBf16SkewPeerCut) != 0U;
                     const uint64_t first = slice.packed + m;
                     layout.ForEachSpan(slice, first, first + shape.m(), savePeerLimits_,
                                        [&](const PeerTransfer& t, uint64_t packed) __aicore__ {
-                                           epilogue.template SaveRows<SaveMode>(packed - first, t.rowCount, shape.n(),
-                                                                                layout.SavedRow(slice, t) * f + n);
+                                           epilogue.template SaveRows<SaveMode, kOverlapBf16Save>(
+                                               packed - first, t.rowCount, shape.n(),
+                                               layout.SavedRow(slice, t) * f + n);
                                        });
                 }
-                epilogue.Run({shape.m(), shape.n(), 0, 0}, {static_cast<int64_t>(m) * f + n, 0, 0, 0, 0, 0});
-                GateUpCompletion::Release(sequence++);
+                if constexpr (kOverlapBf16Save) {
+                    epilogue.StoreAndPublish(blockShape, blockCoord);
+                } else {
+                    epilogue.Run(blockShape, blockCoord);
+                }
             });
     }
 }

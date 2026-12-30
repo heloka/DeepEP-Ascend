@@ -73,12 +73,12 @@ public:
     };
 
     using Params = Arguments;
-    // Counts are read by Scalar while Gate/Up, encoded activations and p occupy UB.
+    // Counts are read by Scalar while Gate/Up, encoded activations/Hp and p occupy UB.
     __aicore__ inline AscendC::LocalTensor<int32_t> SavedRowPrefix(uint32_t elements) const
     {
         constexpr auto maxElements = MegaMoeBF16Impl::kMaxTotalExperts;
         constexpr uint32_t offset = kWeightOffset - maxElements * sizeof(int32_t);
-        static_assert(kWeightOffset >= maxElements * sizeof(int32_t) + 2U * kTileElements * sizeof(bfloat16_t));
+        static_assert(kWeightOffset >= maxElements * sizeof(int32_t) + kUsedActivationBytes);
         static_assert(kWeightOffset >= maxElements * sizeof(int32_t) + QuantSave::Layout::totalBytesWithClipMasks);
         return AscendC::LocalTensor<int32_t>{AscendC::TPosition::VECCALC, offset, elements};
     }
@@ -112,27 +112,36 @@ public:
         outputN_ = Get<1>(problemShape);
     }
 
-    __aicore__ inline void Run(const BlockShape& blockShape, const BlockCoord& blockCoord)
+    __aicore__ inline void Compute(const BlockShape& blockShape)
     {
         if constexpr (g_coreType != AscendC::AIV) {
             return;
         }
-
         const uint32_t singleM = Get<0>(blockShape);
         const uint32_t singleN = Get<1>(blockShape);
         if (singleM == 0 || singleN == 0) {
             return;
         }
-
-        const uint32_t tileRow = static_cast<uint32_t>(Get<0>(blockCoord) / outputN_);
-        ComputeSwigluDirect(singleM, singleN, tileRow);
-
+        ComputeSwigluDirect(singleM, singleN);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+    }
+
+    __aicore__ inline void StoreAndPublish(const BlockShape& blockShape, const BlockCoord& blockCoord)
+    {
+        if constexpr (g_coreType != AscendC::AIV) {
+            return;
+        }
+        const uint32_t singleM = Get<0>(blockShape);
+        const uint32_t singleN = Get<1>(blockShape);
+        if (singleM == 0 || singleN == 0) {
+            return;
+        }
+        const uint32_t tileRow = static_cast<uint32_t>(Get<0>(blockCoord) / outputN_);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
         AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(singleM),
                                               static_cast<uint32_t>(singleN * sizeof(bfloat16_t)), 0,
                                               static_cast<uint32_t>((outputN_ - singleN) * sizeof(bfloat16_t)), 0};
-        AscendC::DataCopyPad(outputGlobal_[Get<0>(blockCoord)], l0cOutUbFirst_, copyParams);
+        AscendC::DataCopyPad(outputGlobal_[Get<0>(blockCoord)], HpUb(), copyParams);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
@@ -142,43 +151,86 @@ public:
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 
-    __aicore__ inline void LoadRawTile(GM_ADDR gate, GM_ADDR up, uint64_t expertOffset, uint16_t mSize, uint16_t nSize)
+    __aicore__ inline void Run(const BlockShape& blockShape, const BlockCoord& blockCoord)
     {
-        AscendC::GlobalTensor<bfloat16_t> rawGate, rawUp;
-        rawGate.SetGlobalBuffer((__gm__ bfloat16_t*)gate + expertOffset);
-        rawUp.SetGlobalBuffer((__gm__ bfloat16_t*)up + expertOffset);
-        rawGate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        rawUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        Compute(blockShape);
+        StoreAndPublish(blockShape, blockCoord);
+    }
+
+    __aicore__ inline void LoadRawTile(GM_ADDR rawGateUpAddr, uint64_t rawOffset, uint16_t mSize, uint16_t nSize,
+                                       uint32_t tileRow)
+    {
+        AscendC::GlobalTensor<bfloat16_t> rawGateUp;
+        rawGateUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rawGateUpAddr) + rawOffset);
+        rawGateUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
         AscendC::SyncFunc<AscendC::HardEvent::V_MTE2>();
         AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
-        AscendC::DataCopyExtParams copyParams{mSize, static_cast<uint32_t>(nSize * sizeof(bfloat16_t)),
-                                              static_cast<uint32_t>((kTileColumns - nSize) * sizeof(bfloat16_t)), 0, 0};
-        AscendC::DataCopyPad(l0cOutUbFirst_, rawGate, copyParams, {});
-        AscendC::DataCopyPad(l0cOutUbSecond_, rawUp, copyParams, {});
+        rawInterleaved_ = false;
+        if constexpr (!QuantizedSave) {
+            if (nSize == kTileColumns) {
+                rawInterleaved_ = true;
+                AscendC::DataCopy(rawGateUpUb_, rawGateUp, static_cast<uint32_t>(mSize) * (2U * kTileColumns));
+            }
+        }
+        if (!rawInterleaved_) {
+            AscendC::GlobalTensor<bfloat16_t> rawUp;
+            rawUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rawGateUpAddr) + rawOffset + kTileColumns);
+            rawUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+            AscendC::DataCopyExtParams copyParams{
+                mSize, static_cast<uint32_t>(nSize * sizeof(bfloat16_t)),
+                static_cast<uint32_t>((2U * kTileColumns - nSize) * sizeof(bfloat16_t)), 0, 0};
+            AscendC::DataCopyPad(l0cOutUbFirst_, rawGateUp, copyParams, {});
+            AscendC::DataCopyPad(l0cOutUbSecond_, rawUp, copyParams, {});
+        }
+        if (params_.applyTopkWeight) {
+            AscendC::LocalTensor<TopkWeightT> weightUb{AscendC::TPosition::VECIN, kWeightOffset, kTileRows};
+            AscendC::DataCopyExtParams weightCopy{1U, static_cast<uint32_t>(mSize * sizeof(TopkWeightT)), 0U, 0U, 0U};
+            AscendC::DataCopyPad(weightUb, routedTopkWeightGlobal_[tileRow], weightCopy, {});
+        }
         AscendC::SyncFunc<AscendC::HardEvent::MTE2_V>();
     }
 
-    template <uint32_t Mode>
+    __aicore__ inline void BeginSaveRows()
+    {
+        AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+    }
+
+    template <uint32_t Mode, bool DeferSync = false>
     __aicore__ inline void SaveRows(uint32_t row, uint16_t rows, uint16_t cols, uint64_t dst)
     {
-        const uint32_t stride = Ops::Base::CeilAlign(uint32_t(cols), uint32_t(16));
-        auto gate = l0cOutUbFirst_[row * stride];
-        auto up = l0cOutUbSecond_[row * stride];
         if constexpr (Mode == MegaMoeBF16Impl::kSaveMxFp8) {
+            static_assert(QuantizedSave, "MXFP8 save requires QuantizedSave=true");
+            static_assert(!DeferSync, "MXFP8 save shares UB with SwiGLU and must complete before Compute");
+            const uint32_t stride = Ops::Base::CeilAlign(uint32_t(cols), uint32_t(16));
+            auto gate = l0cOutUbFirst_[row * stride];
+            auto up = l0cOutUbSecond_[row * stride];
             quantSave_.Save(gate, up, params_.savedGateGmAddr, params_.savedUpGmAddr, params_.savedGateScaleGmAddr,
                             params_.savedUpScaleGmAddr, params_.savedGateHighGmAddr, params_.savedUpLowGmAddr,
                             params_.savedUpHighGmAddr, params_.swigluLimit, rows, cols, outputN_, dst);
+            AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
         } else {
+            static_assert(!DeferSync || kUseDisjointHpUb, "Deferred save sync requires disjoint Hp UB");
             AscendC::GlobalTensor<bfloat16_t> savedGate, savedUp;
             savedGate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.savedGateGmAddr) + dst);
             savedUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.savedUpGmAddr) + dst);
-            const AscendC::DataCopyExtParams cp{rows, uint32_t(cols * sizeof(bfloat16_t)), 0,
+            const uint32_t ubStride =
+                rawInterleaved_ ? 2U * kTileColumns : Ops::Base::CeilAlign(uint32_t(cols), uint32_t(16));
+            auto gate = rawInterleaved_ ? rawGateUpUb_[row * ubStride] : l0cOutUbFirst_[row * ubStride];
+            auto up = rawInterleaved_ ? rawGateUpUb_[row * ubStride + kTileColumns] : l0cOutUbSecond_[row * ubStride];
+            constexpr uint32_t kInterleavedSrcStrideBlocks = (kTileColumns * sizeof(bfloat16_t)) / 32U;
+            static_assert((kTileColumns * sizeof(bfloat16_t)) % 32U == 0U);
+            const uint32_t srcStrideBlocks = rawInterleaved_ ? kInterleavedSrcStrideBlocks : 0U;
+            const AscendC::DataCopyExtParams cp{rows, uint32_t(cols * sizeof(bfloat16_t)), srcStrideBlocks,
                                                 uint32_t((outputN_ - cols) * sizeof(bfloat16_t)), 0};
-            AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+            if constexpr (!DeferSync) {
+                AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+            }
             AscendC::DataCopyPad(savedGate, gate, cp);
             AscendC::DataCopyPad(savedUp, up, cp);
+            if constexpr (!DeferSync) {
+                AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
+            }
         }
-        AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
     }
 
 private:
@@ -187,31 +239,42 @@ private:
     static constexpr uint32_t kTileColumns = tla::get<1>(L0TileShape_{});
     static constexpr uint32_t kTileElements = kTileRows * kTileColumns;
     using QuantSave = std::conditional_t<QuantizedSave, SavedGateUpMxFp8<kTileRows, kTileColumns>, NoSavedGateUpQuant>;
+    // Keep all epilogue buffers (raw Gate/Up, Hp or MXFP8 scratch, SavedRowPrefix, and weights)
+    // within Ascend 950's 216 KiB hybrid SIMD+SIMT UB budget (256 KiB - 8 KiB sys - 32 KiB SIMT DCache).
+    static constexpr uint32_t kHybridUbBytes = 216U * 1024U;
+    static_assert(kHybridUbBytes <= Catlass::Arch::Ascend950::UB_SIZE);
+    static constexpr bool kUseDisjointHpUb = !QuantizedSave;
+    static constexpr uint32_t kHpUbOffset = kUseDisjointHpUb ? 2U * kTileElements * sizeof(bfloat16_t) : 0U;
+    static constexpr uint32_t kUsedActivationBytes = (kUseDisjointHpUb ? 3U : 2U) * kTileElements * sizeof(bfloat16_t);
     static constexpr uint32_t kWeightBytes = (kTileRows * sizeof(TopkWeightT) + 31) / 32 * 32;
-    static constexpr uint32_t kWeightOffset = Catlass::Arch::Ascend950::UB_SIZE - kWeightBytes;
-    static_assert(2U * kTileElements * sizeof(bfloat16_t) <= Catlass::Arch::Ascend950::UB_SIZE,
-                  "The BF16 SwiGLU input tiles must fit in A5 UB");
+    static constexpr uint32_t kWeightOffset = kHybridUbBytes - kWeightBytes;
+    static_assert(kUsedActivationBytes <= kHybridUbBytes, "The BF16 SwiGLU UB tiles must fit in A5 hybrid UB");
 
-    __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize, uint32_t tileRow)
+    __aicore__ inline AscendC::LocalTensor<bfloat16_t>& HpUb()
+    {
+        if constexpr (kUseDisjointHpUb) {
+            return hpUb_;
+        } else {
+            return l0cOutUbFirst_;
+        }
+    }
+
+    __aicore__ inline void ComputeSwigluDirect(uint16_t mSize, uint16_t nSize)
     {
         constexpr uint16_t lanes = 256 / sizeof(float);
-        const uint32_t stride = Ops::Base::CeilAlign(uint32_t(nSize), uint32_t(16));
+        const uint32_t outStride = Ops::Base::CeilAlign(uint32_t(nSize), uint32_t(16));
+        const uint32_t inStride = rawInterleaved_ ? 2U * kTileColumns : outStride;
         const bool kimiSiTU = params_.kimiSiTU;
         const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const float limit = params_.swigluLimit;
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
-        auto* up = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
-        // Place weights beyond every MXFP8 data/scale/clamp-mask buffer: Save
+        auto* up = rawInterleaved_ ? (gate + kTileColumns) : (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
+        auto* hp = (__ubuf__ bfloat16_t*)HpUb().GetPhyAddr();
+        // Place weights beyond every activation/MXFP8 buffer: Save
         // may still have MTE3 readers. No alias and no early pipeline drain.
-        static_assert(kWeightOffset >= 2U * kTileElements * sizeof(bfloat16_t));
+        static_assert(kWeightOffset >= kUsedActivationBytes);
         static_assert(kWeightOffset >= QuantSave::Layout::totalBytesWithClipMasks);
         AscendC::LocalTensor<TopkWeightT> weightUb{AscendC::TPosition::VECIN, kWeightOffset, kTileRows};
-        if (params_.applyTopkWeight) {
-            AscendC::SyncFunc<AscendC::HardEvent::V_MTE2>();
-            AscendC::DataCopyExtParams p{1, uint32_t(mSize * sizeof(TopkWeightT)), 0, 0, 0};
-            AscendC::DataCopyPad(weightUb, routedTopkWeightGlobal_[tileRow], p, {});
-            AscendC::SyncFunc<AscendC::HardEvent::MTE2_V>();
-        }
         auto* weights = (__ubuf__ TopkWeightT*)weightUb.GetPhyAddr();
         // Direct B16 unpack follows the reference implementation. Arithmetic,
         // accurate division and clipping remain in FP32 until the output cast.
@@ -241,9 +304,9 @@ private:
                     AscendC::Reg::RegTensor<bfloat16_t> g, u, output;
                     AscendC::Reg::RegTensor<float> gf, uf, neg, exp, denom, silu, value;
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(
-                        g, gate + row * stride + col);
+                        g, gate + row * inStride + col);
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(
-                        u, up + row * stride + col);
+                        u, up + row * inStride + col);
                     AscendC::Reg::Cast<float, bfloat16_t, kCastBF16ToFP32>(gf, g, mask);
                     AscendC::Reg::Cast<float, bfloat16_t, kCastBF16ToFP32>(uf, u, mask);
                     if (clip) {
@@ -260,23 +323,26 @@ private:
                     // Keep H in FP32 through route weighting; only the GEMM input Hp is BF16.
                     AscendC::Reg::Cast<bfloat16_t, float, kCastFP32ToBF16>(output, value, mask);
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                        gate + row * stride + col, output, mask);
+                        hp + row * outStride + col, output, mask);
                 }
             }
         }
     }
 
+    AscendC::LocalTensor<bfloat16_t> rawGateUpUb_{AscendC::TPosition::VECIN, 0, 2U * kTileElements};
     AscendC::LocalTensor<bfloat16_t> l0cOutUbFirst_{AscendC::TPosition::VECIN, 0, kTileElements};
     AscendC::LocalTensor<bfloat16_t> l0cOutUbSecond_{AscendC::TPosition::VECIN, kTileElements * sizeof(bfloat16_t),
                                                      kTileElements};
+    AscendC::LocalTensor<bfloat16_t> hpUb_{AscendC::TPosition::VECOUT, kHpUbOffset, kTileElements};
+    bool rawInterleaved_{false};
     AscendC::GlobalTensor<bfloat16_t> outputGlobal_;
     AscendC::GlobalTensor<TopkWeightT> routedTopkWeightGlobal_;
     __gm__ int32_t* groupFlagListGmAddr_{nullptr};
     Params params_{};
     int64_t outputN_{0};
     QuantSave quantSave_;
-    static_assert(QuantSave::Layout::totalBytesWithClipMasks <= Catlass::Arch::Ascend950::UB_SIZE,
-                  "Saved gate/up MXFP8 scratch must fit AIV0 UB");
+    static_assert(QuantSave::Layout::totalBytesWithClipMasks <= kHybridUbBytes,
+                  "Saved gate/up MXFP8 scratch must fit AIV0 hybrid UB");
     static_assert(kTileRows == 256 && kTileColumns == 128, "SwiGLU consumes M256 Gate128/Up128 pairs");
 };
 

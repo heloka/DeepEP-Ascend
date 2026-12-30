@@ -8,13 +8,18 @@
 
 namespace MegaMoeBF16Impl::Wave {
 
-// Two credits overlap the next Gate/Up write with the preceding epilogue.
-// AIV0 returns each credit after the epilogue retires; GM addresses are distinct.
+// Four credits overlap multiple Gate/Up Fixpipe writes with the AIV0 epilogue.
+// Event IDs 8..11 (full) and 12..15 (empty) stay within AIV0's 0..15 Mode 4 range,
+// leaving AIV1's 16..31 range (used by Gmm2AivCompletion) untouched.
+// AIV0 releases each raw GM slot on PIPE_MTE2 as soon as LoadRawTile finishes reading it;
+// subsequent activation and saving operate on private UB, and GM addresses are distinct.
 struct GateUpCompletion {
-    static constexpr uint32_t kStages = 2, kFull = 12, kEmpty = 14;
+    static constexpr uint32_t kStages = 4, kFull = 8, kEmpty = 12;
+    static_assert(kFull + kStages <= kEmpty);
+    static_assert(kEmpty + kStages <= 16);
     __aicore__ static inline void InitConsumer()
     {
-        for (uint32_t i = 0; i < kStages; ++i) asc_sync_intra_arrive(PIPE_MTE3, kEmpty + i);
+        for (uint32_t i = 0; i < kStages; ++i) asc_sync_intra_arrive(PIPE_MTE2, kEmpty + i);
     }
     __aicore__ static inline void Acquire(uint32_t sequence)
     {
@@ -30,7 +35,7 @@ struct GateUpCompletion {
     }
     __aicore__ static inline void Release(uint32_t sequence)
     {
-        asc_sync_intra_arrive(PIPE_MTE3, kEmpty + sequence % kStages);
+        asc_sync_intra_arrive(PIPE_MTE2, kEmpty + sequence % kStages);
     }
     __aicore__ static inline void Drain()
     {
