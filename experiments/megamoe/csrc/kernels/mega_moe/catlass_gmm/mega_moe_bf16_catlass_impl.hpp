@@ -108,34 +108,16 @@ struct WaveGateUpOutput : Tensor {
 };
 
 template <class Tensor>
-struct WaveMergedGateUpOutput : Tensor {
-    using BaseTensor = Tensor;
-    __aicore__ inline explicit WaveMergedGateUpOutput(const Tensor& merged) : Tensor(merged) {}
-};
-
-template <class Tensor>
 struct IsWaveGateUpOutput : std::false_type {};
 template <class Tensor>
 struct IsWaveGateUpOutput<WaveGateUpOutput<Tensor>> : std::true_type {};
-
-template <class Tensor>
-struct IsWaveMergedGateUpOutput : std::false_type {};
-template <class Tensor>
-struct IsWaveMergedGateUpOutput<WaveMergedGateUpOutput<Tensor>> : std::true_type {};
 
 template <class TensorDst>
 struct WaveOutputCopy {
     template <class TensorSrc>
     __aicore__ inline void operator()(const TensorDst& dst, const TensorSrc& src, uint8_t unitFlag = 0)
     {
-        if constexpr (IsWaveMergedGateUpOutput<TensorDst>::value) {
-            using BaseTensor = typename TensorDst::BaseTensor;
-            // Full N256 [Gate128, Up128] tile: issue one contiguous Fixpipe transfer into GM.
-            Catlass::Gemm::Tile::CopyL0CToGmTla<ArchTag, TensorSrc, BaseTensor,
-                                                Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
-                copy;
-            copy(static_cast<const BaseTensor&>(dst), src, unitFlag);
-        } else if constexpr (IsWaveGateUpOutput<TensorDst>::value) {
+        if constexpr (IsWaveGateUpOutput<TensorDst>::value) {
             using BaseTensor = typename TensorDst::BaseTensor;
             const auto halfShape = tla::MakeShape(tla::get<0>(dst.originShape()), tla::get<1>(dst.originShape()));
             auto gate = tla::GetTile(src, tla::MakeCoord(0U, 0U), halfShape);
@@ -186,7 +168,7 @@ public:
         const uint32_t h = params.tilingData->k, f = params.tilingData->n / 2U;
         const uint32_t cores = AscendC::GetBlockNum();
         const uint32_t core = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
-        AscendC::GlobalTensor<bfloat16_t> a, b, rawGateUp;
+        AscendC::GlobalTensor<bfloat16_t> a, b, gate, up;
         a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
         const bool isHome = slice.expert < params.tilingData->homeCount;
         const uint64_t weightSlot = isHome ? slice.expert : (slice.expert - params.tilingData->replicaWeightOffset);
@@ -233,17 +215,18 @@ public:
                 auto tileB = tla::GetTile(tb, tla::MakeCoord(0U, 2U * n), tla::MakeShape(shape.k(), 2U * shape.n()));
                 WaveGateUpWeight<decltype(tileB)> pairedWeight(tileB);
                 static_assert(kRawStages == GateUpCompletion::kStages);
-                const uint64_t slot = RawGateUpTileOffset(core, sequence);
-                rawGateUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.forwardRawGate) + slot);
-                // Short-lived AIC -> paired AIV0 handoff buffer: keep in L2 to avoid HBM round-trips.
-                rawGateUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
-                // Host tiling enforces f % 256 == 0, matching WaveWeightCopy's fixed
-                // kPairedColumns=128 load per projection (2 * shape.n() == kTileColumns == 256).
-                auto layout = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(kRows, kTileColumns);
-                auto tgu = tla::MakeTensor(rawGateUp, layout, Catlass::Arch::PositionGM{});
-                auto tileMerged = tla::GetTile(tgu, tla::MakeCoord(0U, 0U), tla::MakeShape(shape.m(), kTileColumns));
-                WaveMergedGateUpOutput<decltype(tileMerged)> output(tileMerged);
-                blockMmad(tileA, pairedWeight, output, Catlass::GemmCoord{shape.m(), kTileColumns, shape.k()});
+                const uint64_t slot = RawTileOffset(core, sequence);
+                gate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.forwardRawGate) + slot);
+                up.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.forwardRawUp) + slot);
+                gate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                auto layout = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(kRows, kPairedColumns);
+                auto tg = tla::MakeTensor(gate, layout, Catlass::Arch::PositionGM{});
+                auto tu = tla::MakeTensor(up, layout, Catlass::Arch::PositionGM{});
+                auto tileGate = tla::GetTile(tg, tla::MakeCoord(0U, 0U), tla::MakeShape(shape.m(), shape.n()));
+                auto tileUp = tla::GetTile(tu, tla::MakeCoord(0U, 0U), tla::MakeShape(shape.m(), shape.n()));
+                WaveGateUpOutput<decltype(tileGate)> output(tileGate, tileUp);
+                blockMmad(tileA, pairedWeight, output, Catlass::GemmCoord{shape.m(), 2U * shape.n(), shape.k()});
                 GateUpCompletion::Publish(sequence++);
             });
     }
