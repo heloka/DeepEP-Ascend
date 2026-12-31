@@ -12,21 +12,6 @@
 
 namespace MegaMoeBF16Routing {
 
-__aicore__ inline AscendC::TEventID UnpermuteInputEvent(uint32_t slot)
-{
-    using namespace AscendC;
-    switch (slot) {
-        case 0U:
-            return EVENT_ID0;
-        case 1U:
-            return EVENT_ID1;
-        case 2U:
-            return EVENT_ID2;
-        default:
-            return EVENT_ID3;
-    }
-}
-
 template <bool HasDropped = false>
 __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input,
                                           AscendC::GlobalTensor<bfloat16_t> expandedX, int32_t row, uint32_t hidden,
@@ -36,7 +21,7 @@ __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input
     if (HasDropped && row < 0) {
         return;
     }
-    const auto event = UnpermuteInputEvent(slot);
+    const auto event = static_cast<TEventID>(slot);
     WaitFlag<HardEvent::V_MTE2>(event);
     DataCopy(input, expandedX[uint64_t{static_cast<uint32_t>(row)} * hidden], hidden);
     SetFlag<HardEvent::MTE2_V>(event);
@@ -138,13 +123,14 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     if (sharedAddr) shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sharedAddr));
 
     for (uint32_t slot = 0; slot < plan.inputSlots; ++slot) {
-        SetFlag<HardEvent::V_MTE2>(UnpermuteInputEvent(slot));
+        SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(slot));
     }
     SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
     uint32_t lastSharedGroup = UINT32_MAX;
     for (uint32_t offset = 0; offset < tokenCount;) {
-        const uint32_t count = groupStride > 1U ? UnpermutePlan::kInterleaveRows : plan.BatchCount(tokenCount - offset);
+        const uint32_t count = groupStride > 1U ? UnpermutePlan::kInterleaveRows
+                                                : plan.BatchCount(tokenCount - offset);
         const uint64_t begin = uint64_t{tokenBegin} + uint64_t{offset} * groupStride;
         // Scalar must finish reading the old index batch before MTE2 reuses UB.
         SyncFunc<HardEvent::S_MTE2>();
@@ -167,12 +153,14 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
             }
             for (uint32_t expert = 0; expert < topK; ++expert) {
                 const uint32_t inputSlot = expert % plan.inputSlots;
-                const auto inputEvent = UnpermuteInputEvent(inputSlot);
+                const auto inputEvent = static_cast<TEventID>(inputSlot);
                 auto input = rows[(UnpermutePlan::kOutputRows + inputSlot) * hidden];
                 if (!HasDropped || indices.GetValue(indexBase + expert) >= 0) {
                     WaitFlag<HardEvent::MTE2_V>(inputEvent);
                     const float weight =
-                        applyWeights ? RouteWeight<TopkWeightT>(weightsAddr, (begin + token) * topK + expert) : 1.0F;
+                        applyWeights
+                            ? RouteWeight<TopkWeightT>(weightsAddr, (begin + token) * topK + expert)
+                            : 1.0F;
                     if constexpr (Backward) {
                         // Match the legacy dX reduction, including addition of +0 to slot 0.
                         AccumulateUnpermuteRoute(sum, converted, input, hidden, expert == 0);
@@ -218,7 +206,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
         offset += count;
     }
     for (uint32_t slot = 0; slot < plan.inputSlots; ++slot) {
-        WaitFlag<HardEvent::V_MTE2>(UnpermuteInputEvent(slot));
+        WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(slot));
     }
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);

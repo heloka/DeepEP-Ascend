@@ -24,7 +24,6 @@ struct UnpermutePlan {
     static constexpr uint32_t kOutputRows = 2;
     static constexpr uint32_t kMinInputRows = 2;
     static constexpr uint32_t kMaxInputRows = 4;
-    static constexpr uint32_t kBf16Rows = kOutputRows + kMinInputRows;
     static constexpr uint32_t kFp32Rows = 2;
     bool enabled = false;
     uint32_t rowBytes = 0;
